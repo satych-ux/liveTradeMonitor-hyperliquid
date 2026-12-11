@@ -63,6 +63,42 @@ so the iOS app was neither built nor run. The iOS project is configured (URL sch
 `ios/Runner/Info.plist`, same Dart code as Android). Please run it in the iOS Simulator on your side;
 TESTING.md §3 lists the checks and the `xcrun simctl openurl` command for deep links.
 
+## How to reproduce the measurements
+Use release (web) or profile (mobile) builds for timing; debug builds are much slower.
+
+**Web: FCP and open wallet → first trade row**
+1. `flutter build web --release && python3 tool/serve_web.py 8080`, open `http://localhost:8080` in Chrome
+   (keep the tab visible: hidden tabs throttle frames).
+2. **FCP:** DevTools → Lighthouse → Performance, or DevTools → Performance → record a reload, or in the
+   console: `performance.getEntriesByName('first-contentful-paint')[0].startTime`.
+3. **Open → first row:** sign in, reload the page, open a wallet. The console prints:
+   * `PERF open→first trade row: Nms (from live snapshot)`: rows the WebSocket snapshot already provided;
+   * `PERF open→history rows rendered: Nms (REST wait + parse Ams, render/other Bms, N rows held)`: the
+     REST history page, with API wait and render time separated.
+   The same lines are `performance` marks (DevTools → Performance → Timings).
+4. **Responsiveness / memory:** DevTools → Performance, record while scrolling and typing a filter (look
+   for long tasks > 50 ms); DevTools → Memory, heap snapshot before and after opening/closing a wallet 20×.
+
+**Android: frame times, CPU, memory**
+* Interactive: `flutter run --profile -d <device>` → press `v` to open DevTools → Performance (frame chart
+  while flinging a populated list and typing in the filter as trades arrive), CPU Profiler, Memory
+  (open/close a wallet 20×; the heap should come back to the same level).
+* Scripted (what produced the numbers above):
+  ```
+  flutter build apk --profile --dart-define=FRAME_LOG=true
+  adb install -r build/app/outputs/flutter-apk/app-profile.apk   # then open the app and sign in once
+  tool/profile_android.sh mylabel                                 # → build/perf/android_mylabel.txt
+  ```
+  It runs idle / fling / filter-typing / 20 open-close phases and logs, every 5 s, frame count, average
+  UI and raster ms, rebuild counters, CPU % (`top`) and PSS memory (`dumpsys meminfo`). Tap coordinates
+  assume a 1080×2400 screen.
+* Cold start: `adb shell am force-stop com.mochatrade.wallet_monitor && adb shell am start -W -n com.mochatrade.wallet_monitor/.MainActivity` (TotalTime).
+* Open → first row: the same `PERF` lines appear in `adb logcat -s flutter:I`.
+* On-device alternative: Developer options → "Profile HWUI rendering" → "On screen as bars".
+
+**iOS:** `flutter run --profile -d <simulator>` → DevTools, as for Android. Simulator timings reflect the
+Mac, not a phone.
+
 ## Known gaps and trade-offs
 * **iOS untested** (see above).
 * **List cap:** each wallet keeps the newest 6000 fills in memory; past that, scrolling stops and the
