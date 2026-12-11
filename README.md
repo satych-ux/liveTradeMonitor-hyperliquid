@@ -4,32 +4,81 @@ Live monitor for up to 5 Hyperliquid wallets: watchlist, trade feed, threshold a
 Uses Hyperliquid's public REST (`https://api.hyperliquid.xyz/info`) and WebSocket
 (`wss://api.hyperliquid.xyz/ws`) APIs directly. No backend, no keys, no signing.
 
-Docs: [SPEC.md](SPEC.md) (task board, tests, run log) · [TESTING.md](TESTING.md) (manual test
-steps per platform, how to profile, measured results).
+More detail: [TESTING.md](TESTING.md) (step-by-step manual tests, profiling, full results) ·
+[SPEC.md](SPEC.md) (task board, automated tests, run log).
 
-## Requirements
-Flutter 3.47.9 (stable) / Dart 3.13.7. Android SDK for Android; Xcode + iOS Simulator for iOS.
-
-## Run
+## How to run locally
+Requirements: Flutter 3.47.9 (stable) / Dart 3.13.7. Android SDK for Android, Xcode + iOS Simulator for iOS.
 ```
 flutter pub get
-flutter test                 # spec tests T1–T8 (45 tests)
-flutter run -d chrome        # web (dev)
-flutter run -d <android-id>  # Android emulator/device
-flutter run -d <ios-sim-id>  # iOS Simulator (needs Xcode)
+flutter test                 # 45 automated tests (T1–T8)
 ```
-Web release with SPA fallback (direct load / refresh of `/wallets/<addr>`):
+**Web**
 ```
-flutter build web --release && python3 tool/serve_web.py 8080
+flutter run -d chrome                                            # dev
+flutter build web --release && python3 tool/serve_web.py 8080   # release, http://localhost:8080
 ```
-Android debug APK: `flutter build apk --debug && adb install -r build/app/outputs/flutter-apk/app-debug.apk`.
-For timing use a profile build: `flutter build apk --profile` (see TESTING.md §5).
+`tool/serve_web.py` adds the SPA fallback, so `/wallets/<addr>` works on direct load and refresh.
 
-Wallets: edit `lib/models/wallet.dart` (one list, max 5, validated, lower-cased). The same feed and
-alert behaviour works for any real Hyperliquid address.
+**Android** (emulator or device with USB debugging)
+```
+flutter run -d <android-id>
+# or: flutter build apk --debug && adb install -r build/app/outputs/flutter-apk/app-debug.apk
+```
+Use a profile build for timing: `flutter build apk --profile` (TESTING.md §5).
 
-Demo profiles: "Demo User A" / "Demo User B" on the sign-in screen. Profile menu (top right of
-the watchlist): switch profile / sign out, and "Reset session (expire)".
+**iOS** (Simulator, needs Xcode)
+```
+open -a Simulator
+flutter run -d <ios-simulator-id>
+```
+
+**Using the app:** pick "Demo User A" or "Demo User B" on the sign-in screen. The profile menu (top right
+of the watchlist) has "Switch profile / sign out" and "Reset session (expire)". Wallets are configured in
+`lib/models/wallet.dart` (one list, max 5); any real Hyperliquid address works.
+
+Deep link: `walletdemo://wallets/0xf5d81a135f756ca16544e53c20fc20643ec3ad53` (web: `/wallets/<address>`).
+
+## What I tested on each platform
+**Web** (release build, Chrome, local server, real API)
+* Sign-in, watchlist (all 5 wallets Live), trade feed, symbol and Buy/Sell filters, older-history paging,
+  "N new trades" indicator, alerts + unread inbox, profile switch.
+* Direct load and refresh of `/wallets/<addr>` (signed out → sign-in keeps the destination), browser Back,
+  unknown address → not-found screen.
+* Tab hidden 10 s → no reconnect, no REST; hidden 40 s → reconnect + windowed backfill, back to Live.
+* Performance: FCP ~250–700 ms; open wallet → first row 24 ms (from the live snapshot); 2000-row REST
+  history on screen 572 ms = 541 ms REST wait + parse + 31 ms render; no long tasks.
+
+**Android** — emulator (API 36) and a physical Motorola Edge 50 Fusion (Android 16, mobile data)
+* Watchlist, feed, filters, history paging and session restore on relaunch; deep links with the app closed, backgrounded and open on another screen
+  (Back returns to the previous screen), invalid link → not-found, system Back, keyboard over the filter field.
+* 25 s in background → same screen and filters, "Connecting…" then Live, missed trades backfilled.
+  A failed first connect on mobile data recovered by itself (backoff).
+* Performance on the phone (profile build): cold start → first frame 763–1164 ms; open wallet → first
+  row 38–42 ms; history render 48–50 ms after the REST wait; flinging ~85 fps with UI 0.6–1.5 ms /
+  raster 1.9–2.3 ms per frame; CPU idle 0–4 %; memory flat (226–234 MB) over 60 open/close cycles.
+
+**iOS — not tested.** I couldn't run iOS: the machine I built this on has no Xcode / iOS Simulator set up,
+so the iOS app was neither built nor run. The iOS project is configured (URL scheme `walletdemo` in
+`ios/Runner/Info.plist`, same Dart code as Android). Please run it in the iOS Simulator on your side;
+TESTING.md §3 lists the checks and the `xcrun simctl openurl` command for deep links.
+
+## Known gaps and trade-offs
+* **iOS untested** (see above).
+* **List cap:** each wallet keeps the newest 6000 fills in memory; past that, scrolling stops and the
+  footer says "Showing the latest 6000 trades" (keeps memory and per-update merge cost bounded).
+* **Recovery cap:** after a disconnect, recovery fetches at most 3 pages (6000 fills) so one busy wallet
+  can't use up the shared rate-limit budget; anything beyond shows "Some trades may be missing after
+  <time>" with Retry.
+* **Recovery paging assumption:** forward recovery assumes a truncated `userFillsByTime` page keeps the
+  oldest rows of the window (not stated in the API docs). Older-history paging doesn't rely on this: it
+  shrinks the window until the page isn't truncated.
+* **Alerts:** only for live fills while the app is in the foreground (as specified); a live fill more than
+  60 s older than the checkpoint watermark is treated as already processed.
+* **Live floods:** every live message merges into the sorted list (O(n), n ≤ 6000). Fine at measured
+  rates; batching live fills per ~50 ms is the planned fix if profiling ever shows it.
+* **Measurements:** emulator raster times are pessimistic (host-GPU translation); REST times depend on
+  the network, so render time is reported separately.
 
 ## Deep links
 * Android: `adb shell am start -a android.intent.action.VIEW -d "walletdemo://wallets/0xf5d81a135f756ca16544e53c20fc20643ec3ad53"`
@@ -127,21 +176,3 @@ wallet feed).
   harness: `flutter drive --profile` writes `build/perf/<PERF_LABEL>.json`.
 * Web: the wallet screen logs `PERF open→first trade row` to the console; FCP is in Chrome DevTools →
   Performance on `build/web` served by `tool/serve_web.py`.
-
-## Measured performance (summary, details in TESTING.md)
-* Web (release, Chrome, local server): FCP ~250–700 ms; open wallet → first row 24 ms (live snapshot);
-  2000-row REST history on screen 572 ms = 541 ms REST wait + parse + 31 ms render.
-* Android, Motorola Edge 50 Fusion (profile build, mobile data): cold start → first frame 763–1164 ms;
-  open wallet → first row 38–42 ms; history render 48–50 ms after the REST wait; flinging ~85 fps with
-  UI 0.6–1.5 ms / raster 1.9–2.3 ms per frame; CPU idle 0–4 %; memory flat (226–234 MB) over 60 open/close cycles.
-
-## Known limitations / trade-offs
-* iOS: built and configured (URL scheme `walletdemo` in Info.plist) but not run here, because the dev Mac
-  has no Xcode. The reviewer can run it in the iOS Simulator.
-* The trade list keeps the newest 6000 fills per wallet; past that, scrolling stops and the footer says so.
-* Recovery after a disconnect fetches at most 3 pages (6000 fills) to protect the shared rate-limit budget;
-  anything beyond shows "Some trades may be missing after <time>" with Retry.
-* Forward recovery paging assumes a truncated `userFillsByTime` page keeps the oldest rows of the window
-  (older-history paging does not rely on this: it shrinks the window until the page is not truncated).
-* Alerts fire only for live fills while the app is in the foreground; a live fill more than 60 s older
-  than the checkpoint watermark is treated as already processed.
