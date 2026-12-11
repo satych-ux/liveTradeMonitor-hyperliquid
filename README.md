@@ -1,0 +1,147 @@
+# Wallet Monitor (Flutter · Android / iOS / Web)
+
+Live monitor for up to 5 Hyperliquid wallets: watchlist, trade feed, threshold alerts.
+Uses Hyperliquid's public REST (`https://api.hyperliquid.xyz/info`) and WebSocket
+(`wss://api.hyperliquid.xyz/ws`) APIs directly. No backend, no keys, no signing.
+
+Docs: [SPEC.md](SPEC.md) (task board, tests, run log) · [TESTING.md](TESTING.md) (manual test
+steps per platform, how to profile, measured results).
+
+## Requirements
+Flutter 3.47.9 (stable) / Dart 3.13.7. Android SDK for Android; Xcode + iOS Simulator for iOS.
+
+## Run
+```
+flutter pub get
+flutter test                 # spec tests T1–T8 (45 tests)
+flutter run -d chrome        # web (dev)
+flutter run -d <android-id>  # Android emulator/device
+flutter run -d <ios-sim-id>  # iOS Simulator (needs Xcode)
+```
+Web release with SPA fallback (direct load / refresh of `/wallets/<addr>`):
+```
+flutter build web --release && python3 tool/serve_web.py 8080
+```
+Android debug APK: `flutter build apk --debug && adb install -r build/app/outputs/flutter-apk/app-debug.apk`.
+For timing use a profile build: `flutter build apk --profile` (see TESTING.md §5).
+
+Wallets: edit `lib/models/wallet.dart` (one list, max 5, validated, lower-cased). The same feed and
+alert behaviour works for any real Hyperliquid address.
+
+Demo profiles: "Demo User A" / "Demo User B" on the sign-in screen. Profile menu (top right of
+the watchlist): switch profile / sign out, and "Reset session (expire)".
+
+## Deep links
+* Android: `adb shell am start -a android.intent.action.VIEW -d "walletdemo://wallets/0xf5d81a135f756ca16544e53c20fc20643ec3ad53"`
+* iOS Simulator: `xcrun simctl openurl booted "walletdemo://wallets/0xf5d81a135f756ca16544e53c20fc20643ec3ad53"`
+* Web: `http://localhost:8080/wallets/0xf5d8…ad53`
+
+Only `walletdemo://wallets/<40-hex address>` is accepted; anything else → "not found" screen
+with a route back to the watchlist. Links never select a profile. Signed out → sign-in shows the
+pending destination; Cancel discards it. Running app → link is *pushed* so Back returns to the
+previous screen; cold start → stack is watchlist → wallet.
+
+## Code structure (MVVM)
+```
+lib/
+  models/       plain data + pure logic, no Flutter
+                wallet.dart (WalletConfig, max 5) · fill.dart (Fill, parsing) ·
+                fill_store.dart (FillStore, FeedFilter, FilteredFeed) ·
+                alert.dart (AlertRule, AlertItem, AlertCheckpoint) · demo_profile.dart
+  services/     talk to the outside world
+                hyperliquid_api.dart (REST + RateLimiter) · hyperliquid_socket.dart (WebSocket) ·
+                local_storage.dart (SharedPreferences, StorageKeys) · history_loader.dart (paging, recovery)
+  view_models/  Cubits with Equatable states, what the views listen to
+                session_view_model.dart · wallet_view_model.dart (one per wallet) ·
+                connection_view_model.dart · alerts_view_model.dart ·
+                wallet_monitor.dart (per profile: owns the socket and drives the wallet view models)
+  views/        widgets only: screens, FillRow, WalletStatus, formatting
+  app/          app widget, router, deep-link checks, perf counters
+```
+Views read view models and call their methods. View models use services and models. Models
+and services never import views.
+
+## Data flow
+1. Sign-in creates a `WalletMonitor` (per profile). It opens **one** WebSocket and subscribes
+   `userFills` for every configured wallet (ping 30 s, stale-detect 75 s, backoff 1→30 s + jitter).
+2. The WS **snapshot** fills the watchlist. If a snapshot has no in-scope fill, one REST
+   `userFills` call finds the real latest perp trade (empty state only after REST confirms).
+3. Opening a wallet loads REST `userFills` (latest 2000) once per session; scrolling down pages
+   older history with `userFillsByTime` (adaptive window, shrinks if a page hits the 2000 cap,
+   stops when the API's retained history ends).
+4. All sources merge into a per-wallet `FillStore` keyed by `tid` → no duplicates at the
+   history/snapshot/live boundary regardless of arrival order. Retention capped at 6000 rows; once full,
+   paging stops (no repeat requests) and the footer says "Showing the latest 6000 trades".
+5. On reconnect/resume: snapshot is merged; if it doesn't reach back to the newest fill we held
+   (or the wallet's history is loaded), `recoverSince` backfills via REST. Unrecoverable spans
+   (API cap, errors) show a warning + Retry instead of pretending to be in sync.
+6. Scope filter: perps on the original venue only — excludes `@N` / `A/B` spot and `dex:COIN`.
+
+## Alerts & checkpoint
+* Rule per (profile, wallet): threshold (finite > 0), enabled, `activatedAt`.
+* Only **non-snapshot WS messages while foreground** are evaluated. History, snapshots and
+  backfills never alert. Fills with `time < activatedAt` never alert.
+* Checkpoint per (profile, wallet) = `{watermark, tids}`: watermark = newest fill time seen on
+  the stream (snapshot or live); `tids` = processed trade ids within 60 s of the watermark
+  (≤500). A fill is "processed" if its tid is in the set or it is older than watermark−60 s.
+  Snapshots advance it too, so a reconnect/relaunch replay can't alert again; same-millisecond
+  fills are told apart by tid.
+* Inbox bounded to 100, unread count, read state persisted. Storage keys
+  `v1:<profile>:rule|ckpt:<wallet>` and `v1:<profile>:inbox` (SharedPreferences / localStorage).
+
+## Security / isolation
+* Sign-out, profile switch and "Reset session" dispose the service: socket closed, timers
+  cancelled, listeners removed. Every async continuation checks the disposed flag / request
+  token, so late responses can't repopulate a screen or fire another profile's alerts.
+* API strings rendered as plain `Text`; malformed JSON/fields dropped without crashing.
+* `next` after sign-in only accepts internal paths (no open redirect).
+
+## Lifecycle
+`AppLifecycleListener`: hide → alerts stop at once; socket + timers stop after a grace period
+(web 30 s, mobile 10 s), so quick tab/app switches cost nothing. Show → if the socket was
+paused (or the OS froze the grace timer) a fresh socket connects; the WS snapshot is only the
+latest 30 fills, so wallets whose snapshot doesn't reach back are backfilled with
+`userFillsByTime(<newest held before gap>, now)` — one at a time, on-screen wallet first.
+Status: "Reconnecting in Ns" / "Live · queued" / "Live · recovering" /
+"Live · waiting (rate limit ~Ns)" / gap warning with Retry.
+Connectivity regained → immediate reconnect. Screen + filters survive (filters live on the
+wallet feed).
+
+## Performance notes
+* State: Bloc/Cubit with Equatable states (`SessionViewModel`, per-wallet `WalletViewModel`, `ConnectionViewModel`,
+  `AlertsViewModel`, `ScrollFreezeCubit`). Widgets subscribe narrowly with `BlocSelector` / `buildWhen` /
+  `listenWhen`, so a fill on one wallet never rebuilds another, and a status change never rebuilds rows.
+* Trade rows are drawn by a `CustomPainter` from an LRU cache of laid-out `TextPainter`s (160 entries),
+  with a `Semantics` label for accessibility. Row widgets are cached per fill and keyed by `tid`, so a
+  live update builds only the new row (test T6.6). The list uses a fixed `itemExtent`,
+  `findChildIndexCallback` and `RepaintBoundary`s around the header and the list; the status dot is a
+  `CustomPainter`.
+* Times are absolute (no "x ago"), so nothing needs a ticking timer: a static screen produces 0 frames.
+* REST JSON (≈1 MB for 2000 fills) is decoded and parsed via `compute`. Older rows are held back while
+  scrolled ("N new trades").
+* Profiling (Android, profile build):
+  `flutter build apk --profile --dart-define=FRAME_LOG=true`, install it, sign in once, then run
+  `tool/profile_android.sh <label>`. It logs per-5 s frame count, average UI and raster ms, and
+  rebuild counters per phase, plus PSS memory over 20 open/close cycles and CPU %.
+  Results are in SPEC.md (T8). There is also an `integration_test/perf_test.dart` + `test_driver/perf_driver.dart`
+  harness: `flutter drive --profile` writes `build/perf/<PERF_LABEL>.json`.
+* Web: the wallet screen logs `PERF open→first trade row` to the console; FCP is in Chrome DevTools →
+  Performance on `build/web` served by `tool/serve_web.py`.
+
+## Measured performance (summary, details in TESTING.md)
+* Web (release, Chrome, local server): FCP ~250–700 ms; open wallet → first row 24 ms (live snapshot);
+  2000-row REST history on screen 572 ms = 541 ms REST wait + parse + 31 ms render.
+* Android, Motorola Edge 50 Fusion (profile build, mobile data): cold start → first frame 763–1164 ms;
+  open wallet → first row 38–42 ms; history render 48–50 ms after the REST wait; flinging ~85 fps with
+  UI 0.6–1.5 ms / raster 1.9–2.3 ms per frame; CPU idle 0–4 %; memory flat (226–234 MB) over 60 open/close cycles.
+
+## Known limitations / trade-offs
+* iOS: built and configured (URL scheme `walletdemo` in Info.plist) but not run here, because the dev Mac
+  has no Xcode. The reviewer can run it in the iOS Simulator.
+* The trade list keeps the newest 6000 fills per wallet; past that, scrolling stops and the footer says so.
+* Recovery after a disconnect fetches at most 3 pages (6000 fills) to protect the shared rate-limit budget;
+  anything beyond shows "Some trades may be missing after <time>" with Retry.
+* Forward recovery paging assumes a truncated `userFillsByTime` page keeps the oldest rows of the window
+  (older-history paging does not rely on this: it shrinks the window until the page is not truncated).
+* Alerts fire only for live fills while the app is in the foreground; a live fill more than 60 s older
+  than the checkpoint watermark is treated as already processed.
